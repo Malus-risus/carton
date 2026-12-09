@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using Grpc.Core;
 using carton.Core.Models;
@@ -64,6 +65,55 @@ public partial class SingBoxManager
 
         _monitorCancellation = new CancellationTokenSource();
         return _monitorCancellation.Token;
+    }
+
+    private static readonly TimeSpan MonitorDisconnectGraceDelay = TimeSpan.FromMilliseconds(150);
+
+    private bool IsMonitorSessionEnding(CancellationToken cancellationToken)
+    {
+        if (cancellationToken.IsCancellationRequested ||
+            _disposed ||
+            _state.Status != ServiceStatus.Running)
+        {
+            return true;
+        }
+
+        var process = _process;
+        if (process != null)
+        {
+            try
+            {
+                if (process.HasExited)
+                {
+                    return true;
+                }
+            }
+            catch (InvalidOperationException)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private async Task<bool> ShouldSuppressMonitorDisconnectWarningAsync(
+        StatusCode statusCode,
+        int previousConsecutiveFailures,
+        CancellationToken cancellationToken)
+    {
+        if (IsMonitorSessionEnding(cancellationToken))
+        {
+            return true;
+        }
+
+        if (previousConsecutiveFailures == 0 && statusCode == StatusCode.Unavailable)
+        {
+            await DelaySafelyAsync(MonitorDisconnectGraceDelay, cancellationToken).ConfigureAwait(false);
+            return IsMonitorSessionEnding(cancellationToken);
+        }
+
+        return false;
     }
 
     private void CancelRuntimeMonitors()
@@ -149,8 +199,38 @@ public partial class SingBoxManager
             {
                 break;
             }
+            catch (RpcException) when (cancellationToken.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (RpcException e)
+            {
+                if (IsTerminalRpcFailure(e.StatusCode))
+                {
+                    LogWarn($"Log monitor terminal error, stopping: {e.StatusCode} {e.Message}");
+                    break;
+                }
+
+                if (await ShouldSuppressMonitorDisconnectWarningAsync(e.StatusCode, consecutiveFailures, cancellationToken).ConfigureAwait(false))
+                {
+                    break;
+                }
+
+                consecutiveFailures++;
+                if (consecutiveFailures == 1 || consecutiveFailures % 10 == 0)
+                {
+                    LogWarn($"Log monitor RPC error: {e.StatusCode} {e.Message}");
+                }
+
+                await DelaySafelyAsync(TimeSpan.FromSeconds(Math.Min(5, consecutiveFailures)), cancellationToken);
+            }
             catch (Exception e)
             {
+                if (IsMonitorSessionEnding(cancellationToken))
+                {
+                    break;
+                }
+
                 consecutiveFailures++;
                 if (consecutiveFailures == 1 || consecutiveFailures % 10 == 0)
                 {
@@ -240,6 +320,26 @@ public partial class SingBoxManager
             }
             catch (RpcException e)
             {
+                if (IsTerminalRpcFailure(e.StatusCode))
+                {
+                    LogWarn($"Status monitor terminal error, stopping: {e.StatusCode} {e.Message}");
+                    break;
+                }
+
+                if (_process == null &&
+                    _state.Status == ServiceStatus.Running &&
+                    RuntimeInformation.IsOSPlatform(OSPlatform.Windows) &&
+                    !string.IsNullOrWhiteSpace(_windowsElevatedHelperToken) &&
+                    await TryHandleWindowsElevatedRuntimeExitAsync(cancellationToken).ConfigureAwait(false))
+                {
+                    break;
+                }
+
+                if (await ShouldSuppressMonitorDisconnectWarningAsync(e.StatusCode, consecutiveFailures, cancellationToken).ConfigureAwait(false))
+                {
+                    break;
+                }
+
                 consecutiveFailures++;
                 if (consecutiveFailures == 1 || consecutiveFailures % 10 == 0)
                 {
@@ -248,12 +348,13 @@ public partial class SingBoxManager
 
                 await DelaySafelyAsync(TimeSpan.FromSeconds(Math.Min(5, consecutiveFailures)), cancellationToken);
             }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-            {
-                break;
-            }
             catch (Exception e)
             {
+                if (IsMonitorSessionEnding(cancellationToken))
+                {
+                    break;
+                }
+
                 consecutiveFailures++;
                 if (consecutiveFailures == 1 || consecutiveFailures % 10 == 0)
                 {
@@ -263,6 +364,86 @@ public partial class SingBoxManager
                 await DelaySafelyAsync(TimeSpan.FromSeconds(Math.Min(5, Math.Max(1, consecutiveFailures))), cancellationToken);
             }
         }
+    }
+
+    private async Task<bool> TryHandleWindowsElevatedRuntimeExitAsync(CancellationToken cancellationToken)
+    {
+        var expectedSession = Volatile.Read(ref _startupLogCaptureSession);
+        var expectedPid = _elevatedPid;
+
+        try
+        {
+            var helperStatus = await TryGetWindowsHelperProcessStatusAsync(includeStartupLogs: false)
+                .ConfigureAwait(false);
+            if (cancellationToken.IsCancellationRequested ||
+                _disposed ||
+                _state.Status != ServiceStatus.Running ||
+                Volatile.Read(ref _startupLogCaptureSession) != expectedSession)
+            {
+                return true;
+            }
+
+            if (!ShouldReportElevatedRuntimeExit(
+                    cancellationToken.IsCancellationRequested,
+                    _disposed,
+                    _state.Status,
+                    expectedSession,
+                    Volatile.Read(ref _startupLogCaptureSession),
+                    expectedPid,
+                    _elevatedPid,
+                    helperStatus))
+            {
+                return false;
+            }
+
+            if (Interlocked.CompareExchange(ref _elevatedRuntimeExitReported, 1, 0) != 0)
+            {
+                return true;
+            }
+
+            var exitCode = helperStatus!.ExitCode ?? -1;
+            var diagnostics = KernelCrashCapture.BuildExitDiagnosticsFromText(exitCode, helperStatus.Error);
+            CancelRuntimeMonitors();
+            ReportUnexpectedKernelExit(exitCode, diagnostics);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            LogWarn($"Failed to query Windows elevated helper after RPC disconnect: {ex.Message}");
+            return false;
+        }
+    }
+
+    internal static bool ShouldReportElevatedRuntimeExit(
+        bool isCanceled,
+        bool isDisposed,
+        ServiceStatus currentStatus,
+        int expectedSession,
+        int currentSession,
+        int? expectedPid,
+        int? currentPid,
+        WindowsHelperProcessStatusResponse? helperStatus)
+    {
+        if (isCanceled ||
+            isDisposed ||
+            currentStatus != ServiceStatus.Running ||
+            currentSession != expectedSession ||
+            currentPid != expectedPid)
+        {
+            return false;
+        }
+
+        if (helperStatus is not { HasProcess: true, IsRunning: false })
+        {
+            return false;
+        }
+
+        if (expectedPid.HasValue && helperStatus.Pid != expectedPid.Value)
+        {
+            return false;
+        }
+
+        return true;
     }
 
     private string ReadLogMonitorLevel(string configPath)

@@ -32,7 +32,7 @@ public sealed class MockSingBoxServer : StartedService.StartedServiceBase
     private readonly List<Group> _groups = new();
     private readonly List<Connection> _connections = new();
     private readonly Dictionary<string, Connection> _closed = new();
-    private readonly List<string> _logLines = new();
+    private readonly List<(LogLevel Level, string Message)> _logLines = new();
     private readonly List<(string GroupTag, bool IsExpand)> _groupExpandCalls = new();
     private readonly List<string> _urlTestCalls = new();
     private readonly List<(string GroupTag, string OutboundTag)> _selectCalls = new();
@@ -142,6 +142,14 @@ public sealed class MockSingBoxServer : StartedService.StartedServiceBase
             connection.ClosedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             _connections.Remove(connection);
             _closed[id] = connection;
+        }
+    }
+
+    public void AddLogMessage(LogLevel level, string message)
+    {
+        lock (_syncRoot)
+        {
+            _logLines.Add((level, message));
         }
     }
 
@@ -432,15 +440,21 @@ public sealed class MockSingBoxServer : StartedService.StartedServiceBase
         }
     }
 
+    public override Task<DefaultLogLevel> GetDefaultLogLevel(Empty request, ServerCallContext context)
+    {
+        AssertAuthenticated(context);
+        return Task.FromResult(new DefaultLogLevel { Level = LogLevel.Info });
+    }
+
     public override async Task SubscribeLog(Empty request, IServerStreamWriter<Log> responseStream, ServerCallContext context)
     {
         AssertAuthenticated(context);
         var replay = new Log { Reset = true };
         lock (_syncRoot)
         {
-            foreach (var line in _logLines)
+            foreach (var (level, message) in _logLines)
             {
-                replay.Messages.Add(new Log.Types.Message { Level = LogLevel.Info, Message_ = line });
+                replay.Messages.Add(new Log.Types.Message { Level = level, Message_ = message });
             }
         }
 
@@ -480,23 +494,54 @@ public sealed class MockSingBoxServer : StartedService.StartedServiceBase
     }
 
     private TaskCompletionSource<bool>? _clashModeGate;
+    private int _failNextSubscribeClashModeCount;
+    private bool _failActiveClashModeStream;
+
+    public void FailNextSubscribeClashMode(int count)
+    {
+        lock (_syncRoot)
+        {
+            _failNextSubscribeClashModeCount = count;
+        }
+    }
+
+    public void FailActiveClashModeStream()
+    {
+        lock (_syncRoot)
+        {
+            _failActiveClashModeStream = true;
+            _clashModeGate?.TrySetResult(true);
+        }
+    }
 
     public override async Task SubscribeClashMode(Empty request, IServerStreamWriter<Daemon.ClashMode> responseStream, ServerCallContext context)
     {
         AssertAuthenticated(context);
+        lock (_syncRoot)
+        {
+            if (_failNextSubscribeClashModeCount > 0)
+            {
+                _failNextSubscribeClashModeCount--;
+                throw new RpcException(new Grpc.Core.Status(StatusCode.Unavailable, "transient mode disconnect"));
+            }
+        }
+
         // Initial push carries the current mode; every subsequent change (including
         // SetClashMode from any client) pushes the new mode - mirroring the kernel.
         await responseStream.WriteAsync(new Daemon.ClashMode { Mode = _currentMode });
         while (!context.CancellationToken.IsCancellationRequested)
         {
-            var gate = _clashModeGate;
-            if (gate == null)
+            TaskCompletionSource<bool> gate;
+            lock (_syncRoot)
             {
-                lock (_syncRoot)
+                if (_failActiveClashModeStream)
                 {
-                    _clashModeGate ??= new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-                    gate = _clashModeGate;
+                    _failActiveClashModeStream = false;
+                    throw new RpcException(new Grpc.Core.Status(StatusCode.Unavailable, "forced active mode disconnect"));
                 }
+
+                _clashModeGate ??= new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                gate = _clashModeGate;
             }
 
             var completed = await Task.WhenAny(gate.Task, Task.Delay(500, context.CancellationToken));
@@ -505,6 +550,11 @@ public sealed class MockSingBoxServer : StartedService.StartedServiceBase
                 lock (_syncRoot)
                 {
                     _clashModeGate = null;
+                    if (_failActiveClashModeStream)
+                    {
+                        _failActiveClashModeStream = false;
+                        throw new RpcException(new Grpc.Core.Status(StatusCode.Unavailable, "forced active mode disconnect"));
+                    }
                 }
 
                 await responseStream.WriteAsync(new Daemon.ClashMode { Mode = _currentMode });
